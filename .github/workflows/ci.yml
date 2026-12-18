@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-test:
+    name: ruff + pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check dags tests
+      - run: ruff format --check dags tests
+      - run: pytest -q
+
+  schema:
+    name: schema loads on PostgreSQL 16
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: vulnerability
+          POSTGRES_USER: airflow_sec
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U airflow_sec -d vulnerability"
+          --health-interval 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: airflow_sec
+      PGPASSWORD: ci-only
+      PGDATABASE: vulnerability
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: apply sql/*.sql
+        run: for f in sql/*.sql; do psql -v ON_ERROR_STOP=1 -q -f "$f"; done
+      - name: smoke test (insert + view)
+        run: |
+          psql -v ON_ERROR_STOP=1 -c "INSERT INTO vulnerability.nvd_cves (cve_id, vendor, severidade, interacao_usuario, vetor_string_completo, json_original)
+            VALUES ('CVE-2026-0001','Microsoft','CRITICAL','NONE','CVSS:3.1/AV:N/AC:L/PR:N/UI:N',
+            '{\"cve\":{\"configurations\":[{\"criteria\":\"cpe:2.3:a:microsoft:sql_server:2022\"}],\"references\":[{\"url\":\"https://www.exploit-db.com/exploits/1\",\"tags\":[\"Exploit\"]}]}}')"
+          psql -v ON_ERROR_STOP=1 -c "SELECT cve_id, status_prioridade, squad_responsavel FROM vulnerability.vw_vulnerability_intelligence" | tee out.txt
+          grep -q "EMERGÊNCIA" out.txt
+          grep -q "SQUAD INFRA/DBA" out.txt
