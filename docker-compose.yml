@@ -1,0 +1,43 @@
+# Ambiente local: PostgreSQL (base de vulnerabilidades) + Airflow standalone.
+# Uso: cp .env.example .env  &&  docker compose up -d
+services:
+  vulndb:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: vulnerability
+      POSTGRES_USER: airflow_sec
+      POSTGRES_PASSWORD: ${VULNDB_PASSWORD:?defina VULNDB_PASSWORD no .env}
+    volumes:
+      - vulndb-data:/var/lib/postgresql/data
+      # 01_extensions.sql e 02_schema_vulnerability.sql rodam na primeira subida
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432" # exposto só no host local
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow_sec -d vulnerability"]
+      interval: 5s
+      retries: 10
+
+  airflow:
+    image: apache/airflow:2.10.5-python3.11
+    command: standalone
+    depends_on:
+      vulndb:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?defina AIRFLOW_FERNET_KEY no .env}
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+      # Conexão e variáveis via ambiente: nenhum segredo fica no código
+      AIRFLOW_CONN_POSTGRES_VULNERABILITY: postgresql://airflow_sec:${VULNDB_PASSWORD}@vulndb:5432/vulnerability
+      AIRFLOW_VAR_NVD_API_KEY: ${NVD_API_KEY:-}
+      AIRFLOW_VAR_NVD_CONTACT: ${NVD_CONTACT:-}
+      CMDB_CSV_PATH: /opt/airflow/data/ativos_export.csv
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./data:/opt/airflow/data:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  vulndb-data:

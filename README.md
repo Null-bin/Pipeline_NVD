@@ -1,64 +1,100 @@
-# 🛡️ NVD Vulnerability Intelligence System
+# 🛡️ NVD Vulnerability Intelligence
 
-Sistema automatizado de ingestão, enriquecimento e roteamento de vulnerabilidades (CVEs) baseado na API 2.0 do NIST. Este projeto centraliza a gestão de falhas de segurança para equipes de TI e Cibersegurança.
+[![ci](https://github.com/Null-bin/nvd-vuln-intelligence/actions/workflows/ci.yml/badge.svg)](https://github.com/Null-bin/nvd-vuln-intelligence/actions/workflows/ci.yml)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-## Panorama do Projeto
-O sistema gerencia uma base de **330.421 registros** (1999-2026), processando dados em formato JSONB para extrair inteligência acionável.
+Pipeline em **Apache Airflow** que ingere todas as CVEs da **NVD (NIST) API 2.0** num **PostgreSQL**, enriquece com CVSS, CWE, vendor e produto, detecta exploits públicos, **prioriza o risco** e **roteia cada CVE para o squad responsável**.
 
-### Arquitetura do Banco de Dados
-A estrutura opera no **PostgreSQL** dentro do schema `vulnerability`, utilizando o usuário `airflow_sec` para garantir total independência operacional.
+Em produção, a base passou de **330 mil CVEs** (1999-2026).
+
+## Arquitetura
 
 ```mermaid
-erDiagram
-    NVD_CVES ||--o| VW_VULNERABILITY_INTELLIGENCE : "Analisa"
-    ASSETS ||--o| DEFENDER_DETECTIONS : "Monitora"
-    NVD_CVES ||--o| DEFENDER_DETECTIONS : "Vincula"
-    
-    NVD_CVES {
-        varchar cve_id PK "Ex: CVE-2026-25211"
-        text descricao "Resumo técnico da falha"
-        numeric base_score "CVSS 3.x/4.0"
-        jsonb json_original "Carga bruta do NIST"
-        timestamp data_ultima_modificacao "Última atualização no NIST"
-    }
-
-    ASSETS {
-        serial id PK
-        varchar asset_id UK "Identificador Único"
-        varchar endereco_ip "IP do Dispositivo"
-        varchar servico_vinculado "Contexto de Negócio"
-    }
-
+flowchart LR
+  NVD[(NVD API 2.0)] -->|nvd_backfill<br/>nvd_daily_update| PG[(PostgreSQL<br/>schema vulnerability)]
+  CMDB[CMDB export CSV] -->|cmdb_asset_sync| PG
+  PG --> VIEW[vw_vulnerability_intelligence<br/>prioridade + squad]
+  VIEW --> OUT[Dashboards / tickets / SOAR]
 ```
 
+## DAGs
 
+| DAG | Agenda | O que faz |
+|---|---|---|
+| `nvd_backfill` | manual | Carga histórica a partir de uma data (parâmetro `start`), **retomável** via `NVD_BACKFILL_CURSOR` |
+| `nvd_daily_update` | `@daily` | Incremental a partir de `NVD_LAST_RUN` |
+| `cmdb_asset_sync` | `@daily` | Sincroniza o inventário de ativos (CSV do CMDB) com `vulnerability.assets` |
 
-### Fluxo de Automação (Airflow)
-O ecossistema é mantido por duas DAGs principais que garantem a integridade dos dados:
+Toda a lógica de ingestão está em [`dags/nvd_common.py`](dags/nvd_common.py), sem dependência do Airflow e coberta por testes:
 
-nvd_history_load: Responsável pelo backfill histórico (1999-2025). Processou o volume recorde de 42.043 registros em 2025.
+- Janelas de no máximo **120 dias**, limite imposto pela API.
+- **Retry com backoff** para 403, 429 e 5xx, respeitando o rate limit da NVD.
+- O cursor **só avança depois que a janela foi gravada**: se a API falhar, a task fica FAILED e nada é perdido.
+- Upsert em lote (`execute_values`) com deduplicação.
+- Extrai descrição em inglês, CVSS v4.0/3.1/3.0, CWE, vendor/produto (CPE) e a data de modificação da própria NVD.
 
-nvd_daily_update: Coleta diária incremental. Utiliza a lógica de Upsert (ON CONFLICT) para manter o banco sincronizado com as modificações de 2026.
+## Inteligência (`vw_vulnerability_intelligence`)
 
+**Prioridade**
 
-### Inteligência de Roteamento (Views)
-A camada de visão (vw_vulnerability_intelligence) atua como o motor de decisão do sistema:
+| Status | Regra |
+|---|---|
+| 🚨 EMERGÊNCIA | Exploit/PoC público (Exploit-DB, Packet Storm, GitHub, Metasploit) **e** severidade HIGH/CRITICAL |
+| 🔥 CRÍTICO | CRITICAL, explorável pela rede, sem interação do usuário |
+| ⚠️ ALTO RISCO | HIGH ou CRITICAL |
+| ✅ MONITORAMENTO | Demais |
 
- Detecção de Exploits: Identifica automaticamente referências para Exploit-DB, GitHub PoCs e Metasploit no corpo do JSON.
- Priorização de Risco: Classifica as CVEs entre  EMERGÊNCIA,  CRÍTICO e  ALTO RISCO.
- Roteamento para Squads:
-* SQUAD WORKPLACE: Windows 10/11, Chrome e Office.
-* SQUAD INFRA/DBA: Windows Server, SQL Server e SharePoint.
-* SQUAD CREATIVE APPS: Produtos Adobe.
-* SQUAD NETWORK SEC: Ativos Cisco, Fortinet e Palo Alto.
-* SQUAD DEVOPS/SYSOPS: AzureDevOps, Terraform, Puppet, Jekins e outros.
-* SQUAD DATAOPS: Apache Airflow e Spark, Snowflake, Databricks, DataFactory e outros.
-* SQUAD SECOPS e APPSEC: Checkmarx, Veracode, SonarQube, Fortify, Acunetix, Escape e outros  ...
+**Roteamento por squad**
 
+| Squad | Produtos |
+|---|---|
+| WORKPLACE | Windows 10/11, Chrome, Firefox, Edge, Office 365 |
+| INFRA/DBA | Windows Server, SQL Server, Active Directory, SharePoint |
+| CLOUD/SAAS | Azure, AWS, Dynamics, Entra ID |
+| CREATIVE APPS | Adobe |
+| DATA SERVICES | Oracle, MySQL, PostgreSQL, MongoDB |
+| NETWORK/FIREWALL | Fortinet, Cisco, Palo Alto, Check Point |
+| DEVOPS/SYSOPS | Azure DevOps, Terraform, Puppet, Jenkins, Ansible, GitLab, Kubernetes, Docker |
+| DATAOPS | Airflow, Spark, Snowflake, Databricks, Data Factory, Kafka |
+| SECOPS/APPSEC | Checkmarx, Veracode, SonarQube, Fortify, Acunetix |
 
-### Stack Técnica
-Database: PostgreSQL 15+ (JSONB & GIN Indexes).
+O que não se encaixa em nenhum squad vai para *TI - Segurança da Informação*.
 
-Orchestration: Apache Airflow.
+## Como rodar localmente
 
-Ingestion: Python / NVD API 2.0.
+```bash
+cp .env.example .env        # preencha VULNDB_PASSWORD, AIRFLOW_FERNET_KEY e NVD_API_KEY
+docker compose up -d
+```
+
+- **Airflow:** http://localhost:8080. O usuário é `admin` e a senha está em `docker compose exec airflow cat standalone_admin_password.txt`.
+- **PostgreSQL:** `localhost:5432`, banco `vulnerability`, usuário `airflow_sec`.
+- O schema é criado automaticamente a partir de [`sql/`](sql) na primeira subida.
+- Para o sync de ativos, coloque o export do CMDB em `data/ativos_export.csv`. A pasta está no `.gitignore` e nunca vai para o repositório.
+
+Depois dispare `nvd_backfill` pela UI e ative `nvd_daily_update`.
+
+## Estrutura
+
+```
+dags/
+  nvd_common.py          # cliente NVD, parsing e upsert (testável sem Airflow)
+  nvd_backfill.py
+  nvd_daily_update.py
+  cmdb_asset_sync.py
+sql/
+  01_extensions.sql      # pg_trgm
+  02_schema_vulnerability.sql
+tests/test_nvd_common.py
+docker-compose.yml
+```
+
+## Segurança
+
+- Nenhum segredo no código: a conexão e a API key chegam por variáveis de ambiente (`AIRFLOW_CONN_*`, `AIRFLOW_VAR_*`).
+- Portas publicadas apenas em `127.0.0.1`.
+- O CI executa ruff, pytest e carrega o schema num PostgreSQL 16 real, validando a view de priorização. As actions são fixadas por SHA, e o Dependabot está ativo.
+
+## Licença
+
+[MIT](LICENSE)
